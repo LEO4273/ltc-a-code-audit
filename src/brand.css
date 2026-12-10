@@ -1,0 +1,16 @@
+.brandImage {
+  width: 68px;
+  height: 62px;
+  flex: 0 0 68px;
+  object-fit: contain;
+  object-position: center;
+  display: block;
+}
+
+@media (max-width: 520px) {
+  .brandImage {
+    width: 48px;
+    height: 44px;
+    flex-basis: 48px;
+  }
+}
