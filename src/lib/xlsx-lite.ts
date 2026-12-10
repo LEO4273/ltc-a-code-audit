@@ -1,0 +1,21 @@
+import { zipSync, unzipSync, strFromU8, strToU8 } from 'fflate';
+
+type Matrix = unknown[][];
+const esc = (s: string) => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;');
+const colIndex = (ref: string) => { let n=0; for(const c of ref.match(/[A-Z]+/)?.[0]||'') n=n*26+c.charCodeAt(0)-64; return n-1; };
+const xmlText = (xml: string, tag: string) => [...xml.matchAll(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`,'g'))].map(m=>m[1].replace(/<[^>]+>/g,''));
+const firstAttr = (xml: string, tag: string, attr: string) => xml.match(new RegExp(`<${tag}[^>]*\\s${attr}="([^"]+)"`))?.[1] || '';
+export function readXlsx(buffer: ArrayBuffer | Uint8Array): { sheetName: string; matrix: Matrix } {
+  const files=unzipSync(new Uint8Array(buffer)); const workbook=strFromU8(files['xl/workbook.xml']); const rels=strFromU8(files['xl/_rels/workbook.xml.rels']);
+  const sheetMatch=workbook.match(/<sheet[^>]*name="([^"]+)"[^>]*r:id="([^"]+)"/); if(!sheetMatch) throw new Error('找不到 XLSX 工作表');
+  const target=rels.match(new RegExp(`<Relationship[^>]*Id="${sheetMatch[2]}"[^>]*Target="([^"]+)"`))?.[1]||'worksheets/sheet1.xml'; const sheetPath=target.startsWith('xl/')?target:`xl/${target}`; const sheet=strFromU8(files[sheetPath]);
+  const shared=files['xl/sharedStrings.xml']?xmlText(strFromU8(files['xl/sharedStrings.xml']),'si'):[]; const matrix:Matrix=[];
+  for(const row of sheet.matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g)){const cells:unknown[]=[]; for(const c of row[1].matchAll(/<c([^>]*)>([\s\S]*?)<\/c>/g)){const attrs=c[1]; const body=c[2]; const idx=colIndex(firstAttr(`<c${attrs}>`,'c','r')); const type=firstAttr(`<c${attrs}>`,'c','t'); const value=type==='inlineStr'?(xmlText(body,'t').join('')):xmlText(body,'v')[0]||''; cells[idx]=type==='s'?shared[Number(value)]||'':type==='b'?value==='1':value!==''&&!Number.isNaN(Number(value))?Number(value):value;} matrix.push(cells);}
+  return {sheetName:sheetMatch[1],matrix};
+}
+export function writeXlsx(sheets: {name:string; rows: unknown[][]}[]) {
+  const files:Record<string,Uint8Array>={}; const sheetRefs=sheets.map((s,i)=>`<sheet name="${esc(s.name)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join(''); const rels=sheets.map((_,i)=>`<Relationship Id="rId${i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join('');
+  files['xl/workbook.xml']=strToU8(`<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheetRefs}</sheets></workbook>`); files['xl/_rels/workbook.xml.rels']=strToU8(`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels}</Relationships>`); files['_rels/.rels']=strToU8(`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`); files['[Content_Types].xml']=strToU8(`<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${sheets.map((_,i)=>`<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}</Types>`);
+  sheets.forEach((s,i)=>{const rows=s.rows.map((row,ri)=>`<row r="${ri+1}">${row.map((v,ci)=>{const ref=String.fromCharCode(65+ci)+(ri+1); const text=String(v??''); return typeof v==='number'?`<c r="${ref}"><v>${v}</v></c>`:`<c r="${ref}" t="inlineStr"><is><t>${esc(text)}</t></is></c>`}).join('')}</row>`).join(''); files[`xl/worksheets/sheet${i+1}.xml`]=strToU8(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows}</sheetData></worksheet>`);});
+  return zipSync(files,{level:6});
+}

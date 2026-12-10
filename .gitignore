@@ -1,0 +1,6 @@
+node_modules
+dist
+*.xls
+*.xlsx
+*.csv
+.DS_Store
