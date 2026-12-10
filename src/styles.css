@@ -4,3 +4,4 @@
 
 .headerWatermark{flex:0 0 auto;margin-left:auto;color:#58758d;font-size:14px;font-weight:700;letter-spacing:.03em;white-space:nowrap;user-select:text}@media(max-width:900px){header{height:auto;min-height:84px;flex-wrap:wrap;row-gap:4px}.headerWatermark{width:100%;margin-left:0;padding:0 0 8px;text-align:right;font-size:13px}}@media(max-width:520px){header{padding:10px 12px}.headerWatermark{padding-bottom:2px;font-size:13px}}
 .watermark{display:none}
+.sortHeader{width:100%;border:0;background:transparent;color:inherit;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:5px;font:inherit;font-weight:800;text-align:center}.sortHeader:hover,.sortHeader:focus-visible{color:#176fc2;background:#dceefa;border-radius:6px;outline:none}.sortHeader span{font-size:11px;line-height:1;color:#4d7d9e;min-width:12px}
