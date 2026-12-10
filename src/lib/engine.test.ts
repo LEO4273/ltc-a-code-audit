@@ -1,44 +1,26 @@
 import { describe, expect, it } from 'vitest';
-import { classifyRows, runAudit } from './engine';
+import { classifyRows, dateValuesOf, runAuditBundle, type ParsedSource, type SourceKind } from './engine';
 
-const source = (kind: 'support' | 'roster', values: Record<string, unknown>) => ({ kind, fileName: kind, sheetName: kind, headers: [], warnings: [], rows: [{ fileName: kind, rowNumber: 2, values }] });
+const source=(kind:SourceKind, rows:Record<string,unknown>[], fileName:string=kind):ParsedSource=>({kind,fileName,sheetName:'sheet',headers:Object.keys(rows[0]??{}),warnings:[],rows:rows.map((values,i)=>({fileName,rowNumber:i+2,values}))});
+const support=(rows:Record<string,unknown>[])=>source('support',rows,'支審.xls');
+const roster=(rows:Record<string,unknown>[])=>source('roster',rows,'清冊.xlsx');
+const acode=(rows:Record<string,unknown>[])=>source('acode',rows,'A碼.xlsx');
+const base={ '身分證字號':'A123','個案姓名':'測試個案','服務日期':'1151019','服務人員':'照服員甲','服務人員身分證':'C1','服務開始':'09:00','服務結束':'10:00','服務類別':'補助' };
 
-describe('A code audit engine', () => {
-  it('classifies by headers', () => {
-    expect(classifyRows('x.xlsx', 'sheet', [{ '服務日期': '1151019', '服務項目代碼': 'BA02', '身分證字號': 'A' }])).toBe('support');
-    expect(classifyRows('x.xlsx', 'A碼項目清冊', [{ '服務代碼': 'AA09', '身分證號': 'A' }])).toBe('acode');
-  });
-
-  it('does not match name only', () => {
-    const result = runAudit([
-      source('support', { '身分證字號': 'A123', '個案姓名': '同名', '服務日期': '1151019', '服務項目代碼': 'BA02', '服務類別': '1', '數量': '1' }),
-      source('roster', { '身分證號': 'B999', '個案姓名': '同名', '服務日期': '1151019', '服務項目類別': '居家服務', '次數': '1' }),
-    ]);
-    expect(result[0].status).toBe('支審有補助，但政府清冊未見紀錄');
-  });
-
-  it('matches roster by person and date because the roster has no service-code column', () => {
-    const result = runAudit([
-      source('support', { '身分證字號': 'A123', '個案姓名': '測試', '服務日期': '1151019', '服務項目代碼': 'BA02', '服務類別': '1', '數量': '1' }),
-      source('roster', { '身分證號': 'A123', '個案姓名': '測試', '服務日期': '1151019', '服務項目類別': '居家服務', '次數': '1' }),
-    ]);
-    expect(result[0].status).toBe('有補助服務，但當日未見 A 碼紀錄');
-    expect(result[0].rosterCount).toBe(1);
-  });
-
-  it('normalizes Excel serial dates from XLSX sources', () => {
-    const result = runAudit([
-      source('support', { '身分證字號': 'A123', '個案姓名': '測試', '服務日期': '1151019', '服務項目代碼': 'BA02', '服務類別': '1', '數量': '1' }),
-      source('roster', { '身分證號': 'A123', '個案姓名': '測試', '服務日期': 46314, '服務項目類別': '居家服務', '次數': '1' }),
-    ]);
-    expect(result[0].status).toBe('有補助服務，但當日未見 A 碼紀錄');
-  });
-
-  it('splits comma-separated roster service dates', () => {
-    const result = runAudit([
-      source('support', { '身分證字號': 'A123', '個案姓名': '測試', '服務日期': '1151019', '服務項目代碼': 'BA02', '服務類別': '1', '數量': '1' }),
-      source('roster', { '身分證號': 'A123', '個案姓名': '測試', '服務日期': '115/10/01,115/10/19', '服務項目類別': '居家服務', '次數': '2' }),
-    ]);
-    expect(result[0].status).toBe('有補助服務，但當日未見 A 碼紀錄');
-  });
+describe('V0.2 班次導向引擎',()=>{
+  it('classifies support, roster and A-code sources from filename/header evidence',()=>{expect(classifyRows('2026支審.xls','sheet',[{'服務日期請輸入7碼':'1151019','數量 (僅整數)':1}])).toBe('support');expect(classifyRows('清冊.xlsx','清冊',[{'個案編號':'A','服務日期':'1151019','次數':1}])).toBe('roster');expect(classifyRows('A碼.xlsx','A碼項目清冊',[{'身分證號':'A','A碼項目':'BA02'}])).toBe('acode')});
+  it('creates one shift for three service items in the same slot',()=>{const b=runAuditBundle([support([{...base,'服務項目代碼':'BA02','數量':1},{...base,'服務項目代碼':'BA07','數量':2},{...base,'服務項目代碼':'GA09','數量':1}])]);expect(b.results).toHaveLength(1);expect(b.results[0].shift.items).toHaveLength(3)});
+  it('keeps two intervals and two caregivers as separate shifts',()=>{const b=runAuditBundle([support([{...base,'服務項目代碼':'BA02'},{...base,'服務人員':'照服員乙','服務人員身分證':'C2','服務開始':'13:00','服務結束':'14:00','服務項目代碼':'BA07'}])]);expect(b.results).toHaveLength(2)});
+  it('merges contiguous service-item intervals but keeps a later visit separate',()=>{const b=runAuditBundle([support([{...base,'服務開始':'09:00','服務結束':'09:30','服務項目代碼':'BA02'},{...base,'服務開始':'09:30','服務結束':'10:00','服務項目代碼':'BA07'},{...base,'服務開始':'13:00','服務結束':'14:00','服務項目代碼':'GA09'}])]);expect(b.results).toHaveLength(2);expect(b.results[0].shift.items).toHaveLength(2);expect(b.results[0].shift.sourceRows).toHaveLength(2)});
+  it('does not match by name only',()=>{const b=runAuditBundle([support([{...base,'服務項目代碼':'BA02'}]),roster([{'身分證號':'B999','個案姓名':'測試個案','服務日期':'1151019','次數':1}])]);expect(b.results[0].status).toBe('政府清冊未見對應服務')});
+  it('matches roster by person and date, but keeps multi-date quantity unallocated',()=>{const b=runAuditBundle([support([{...base,'服務項目代碼':'BA02'}]),roster([{'身分證號':'A123','個案姓名':'測試個案','服務日期':'1151001,1151019','次數':2}])]);expect(b.results[0].roster[0].quantity).toBeNull();expect(b.stats.unallocatedRosterCount).toBe(2)});
+  it('matches A-code and exposes the same record as a shared reference',()=>{const s=[support([{...base,'服務項目代碼':'BA02'},{...base,'服務人員':'照服員乙','服務人員身分證':'C2','服務開始':'13:00','服務結束':'14:00','服務項目代碼':'BA02'}]),roster([{'身分證號':'A123','服務日期':'1151019','次數':2}]),acode([{'身分證號':'A123','服務日期':'1151019','A碼項目':'BA02','服務人員':'照服員甲','數量':1}])];const b=runAuditBundle(s);expect(b.results).toHaveLength(2);expect(b.stats.acodeUniqueRecordCount).toBe(1);expect(b.stats.sharedAcodeReferenceCount).toBe(1)});
+  it('flags recorded-person mismatch as pending attribution',()=>{const b=runAuditBundle([support([{...base,'服務項目代碼':'BA02'}]),roster([{'身分證號':'A123','服務日期':'1151019','次數':1}]),acode([{'身分證號':'A123','服務日期':'1151019','A碼項目':'BA02','服務人員':'其他人','數量':1}])]);expect(b.results[0].status).toBe('A 碼人員歸屬待確認')});
+  it('counts A-code presence separately from caregiver attribution',()=>{const b=runAuditBundle([support([{...base,'服務項目代碼':'BA02'}]),roster([{'身分證號':'A123','服務日期':'1151019','次數':1}]),acode([{'身分證號':'A123','服務日期':'1151019','A碼項目':'AA09','服務人員':'其他人','數量':1}])]);expect(b.results[0].acodePresence).toBe('有');expect(b.results[0].acodeAttribution).toBe('不一致待確認');expect(b.stats.acodePresenceCounts['有']).toBe(1)});
+  it('does not overwrite same-day same-code support rows when times are missing',()=>{const b=runAuditBundle([support([{...base,'服務開始':'','服務結束':'','服務項目代碼':'BA02','數量':1},{...base,'服務開始':'','服務結束':'','服務項目代碼':'BA02','數量':1}])]);expect(b.results).toHaveLength(2);expect(b.stats.supportQuantity).toBe(2)});
+  it('excludes self-pay rows from the audit',()=>{const b=runAuditBundle([support([{...base,'服務項目代碼':'BA02','服務類別':'自費'}])]);expect(b.results).toHaveLength(0);expect(b.stats.selfPayExcludedCount).toBe(1)});
+  it('preserves duplicate date tokens instead of silently deduplicating',()=>{expect(dateValuesOf({'服務日期':'1151019,1151019'})).toHaveLength(2)});
+  it('keeps an empty A-code source as valid with no evidence',()=>{const b=runAuditBundle([support([{...base,'服務項目代碼':'BA02'}]),roster([{'身分證號':'A123','服務日期':'1151019','次數':1}]),acode([{'身分證號':'A123','服務日期':'1151019','備註':'無 A 碼加成紀錄'}])]);expect(b.stats.acodeRecordCount).toBe(0);expect(b.results[0].status).toBe('當日未見 A 碼紀錄，待人工判斷')});
+  it('keeps an unmatched A-code record separately',()=>{const b=runAuditBundle([acode([{'身分證號':'Z999','服務日期':'1151019','A碼項目':'BA02','數量':1}])]);expect(b.unmatchedAcode).toHaveLength(1)});
+  it('marks missing identity/date/code as source pending',()=>{const b=runAuditBundle([support([{'個案姓名':'無識別','服務日期':'','服務項目代碼':'BA02'}])]);expect(b.results[0].status).toBe('班次或來源資料待確認')});
 });
