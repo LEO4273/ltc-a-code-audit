@@ -28,4 +28,22 @@ describe('服務班次表格姓名排序', () => {
     expect(sorted.slice(1).map(x => x.id)).toEqual([1, 2]);
     expect(cycleResultSort({ key: 'caseName', direction: 'desc' }, 'caregiver')).toEqual({ key: 'caregiver', direction: 'desc' });
   });
+
+  it('sorts normalized Gregorian and ROC service dates with invalid values last', () => {
+    const input = rows([['甲', '林甲'], ['乙', '林乙'], ['丙', '林丙'], ['丁', '林丁']]).map((row, index) => ({
+      ...row,
+      shift: { ...row.shift, serviceDate: ['2026-10-02', '1151001', '無法辨識', '2026-10-02'][index] },
+      id: index,
+    }));
+    const desc = sortResults(input, { key: 'serviceDate', direction: 'desc' });
+    expect(desc.map(x => x.shift.serviceDate)).toEqual(['2026-10-02', '2026-10-02', '1151001', '無法辨識']);
+    expect(desc.slice(0, 2).map(x => x.id)).toEqual([0, 3]);
+    const asc = sortResults(input, { key: 'serviceDate', direction: 'asc' });
+    expect(asc.map(x => x.shift.serviceDate)).toEqual(['1151001', '2026-10-02', '2026-10-02', '無法辨識']);
+  });
+
+  it('cycles service date mutually with the existing name keys', () => {
+    expect(cycleResultSort({ key: 'caregiver', direction: 'desc' }, 'serviceDate')).toEqual({ key: 'serviceDate', direction: 'desc' });
+    expect(cycleResultSort({ key: 'serviceDate', direction: 'asc' }, 'caseName')).toEqual({ key: 'caseName', direction: 'desc' });
+  });
 });
