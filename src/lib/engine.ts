@@ -6,6 +6,7 @@ export type Row = Record<string, unknown>;
 export type SourceRow = { fileName: string; rowNumber: number; values: Row };
 export type ParsedSource = { kind: SourceKind; fileName: string; sheetName: string; headers: string[]; rows: SourceRow[]; warnings: string[] };
 export type AuditStatus = '當日有 A 碼紀錄' | '當日未見 A 碼紀錄，待人工判斷' | '原始資料明確對應' | '支審班次推定對應' | '多人歸屬待確認' | '人員或日期資料待確認' | 'A 碼人員歸屬待確認' | '政府清冊未見對應服務' | '班次或來源資料待確認';
+export type PrimaryCategory = '全部' | '當日有 A 碼' | '當日未見 A 碼' | '清冊／來源異常';
 export type ACodePresence = '有' | '無' | '資料待確認';
 export type ACodeAttribution = '原始資料明確對應' | '支審班次推定對應' | '多人歸屬待確認' | '人員或日期資料待確認' | '未見當日 A 碼';
 export type ServiceItem = { code: string; name: string; quantity: number; source: SourceRow };
@@ -14,8 +15,27 @@ export type ACodeEvidence = { source: SourceRow; date: string; code: string; qua
 export type ServiceShift = { id: string; caseId: string; caseName: string; serviceDate: string; caregiver: string; caregiverId: string; scheduleStart: string; scheduleEnd: string; actualStart: string; actualEnd: string; sourceRows: SourceRow[]; items: ServiceItem[]; slotConfirmed: boolean };
 export type ShiftAuditResult = { shift: ServiceShift; roster: RosterEvidence[]; acodes: ACodeEvidence[]; status: AuditStatus; note: string; acodePresence: ACodePresence; acodeAttribution: ACodeAttribution; recordedPeople: string[]; inferredPeople: string[]; attributionBasis: string; dateAllocationStatus: '可分配' | '日期核給數量待確認' | '無多日數量' };
 export type UnmatchedACode = ACodeEvidence & { reason: string };
-export type AuditStats = { shiftCount: number; uniqueCaseDayCount: number; supportQuantity: number; classifiedShiftCount: number; acodePresenceCounts: Record<ACodePresence, number>; rosterRecordCount: number; acodeRecordCount: number; acodeUniqueRecordCount: number; sharedAcodeReferenceCount: number; statusCounts: Record<AuditStatus, number>; attributionCounts: Record<ACodeAttribution, number>; selfPayExcludedCount: number; unallocatedRosterCount: number; acodeQuantityTotal: number };
+export type AuditStats = { shiftCount: number; uniqueCaseDayCount: number; supportQuantity: number; classifiedShiftCount: number; acodePresenceCounts: Record<ACodePresence, number>; primaryCounts: Record<Exclude<PrimaryCategory, '全部'>, number>; rosterRecordCount: number; acodeRecordCount: number; acodeUniqueRecordCount: number; sharedAcodeReferenceCount: number; statusCounts: Record<AuditStatus, number>; attributionCounts: Record<ACodeAttribution, number>; selfPayExcludedCount: number; unallocatedRosterCount: number; acodeQuantityTotal: number };
 export type AuditBundle = { results: ShiftAuditResult[]; unmatchedAcode: UnmatchedACode[]; stats: AuditStats; sources: ParsedSource[] };
+
+export type SourceValidation = { ready: boolean; message?: string; supportCount: number; rosterCount: number; acodeCount: number; invalidFiles: string[] };
+
+export function validateAuditSources(sources: ParsedSource[]): SourceValidation {
+  const supportCount = sources.filter(s => s.kind === 'support').length;
+  const rosterCount = sources.filter(s => s.kind === 'roster').length;
+  const acodeCount = sources.filter(s => s.kind === 'acode').length;
+  const invalidFiles = sources.filter(s => s.kind === 'unknown').map(s => s.fileName);
+  if (invalidFiles.length) return { ready: false, supportCount, rosterCount, acodeCount, invalidFiles, message: `有檔案無法辨識或解析：${invalidFiles.join('、')}。請確認工作表與表頭格式後重新上傳。` };
+  if (!supportCount) return { ready: false, supportCount, rosterCount, acodeCount, invalidFiles, message: '尚未上傳支審資料，無法建立服務班次。' };
+  if (!rosterCount) return { ready: false, supportCount, rosterCount, acodeCount, invalidFiles, message: '尚未上傳政府清冊資料，無法完成三方交叉查核。' };
+  if (!acodeCount) return { ready: false, supportCount, rosterCount, acodeCount, invalidFiles, message: '尚未上傳政府 A 碼資料，無法判定是否有 A 碼核給紀錄，請補齊後重新查核。' };
+  return { ready: true, supportCount, rosterCount, acodeCount, invalidFiles };
+}
+
+export function primaryCategoryOf(result: ShiftAuditResult): PrimaryCategory {
+  if (result.status === '班次或來源資料待確認' || result.status === '政府清冊未見對應服務' || !result.roster.length) return '清冊／來源異常';
+  return result.acodePresence === '有' ? '當日有 A 碼' : result.acodePresence === '無' ? '當日未見 A 碼' : '清冊／來源異常';
+}
 
 const clean = (v: unknown) => String(v ?? '').replace(/[\s\u3000]+/g, '').trim();
 const exactRowValue = (row: Row, names: string[]) => { const wanted=new Set(names.map(clean)); const entry=Object.entries(row).find(([key])=>wanted.has(clean(key))); return clean(entry?.[1]); };
@@ -96,14 +116,15 @@ export function runAuditBundle(sources: ParsedSource[]): AuditBundle {
   const attributionKeys: ACodeAttribution[] = ['原始資料明確對應', '支審班次推定對應', '多人歸屬待確認', '人員或日期資料待確認', '未見當日 A 碼'];
   const attributionCounts = Object.fromEntries(attributionKeys.map(k => [k, results.filter(r => r.acodeAttribution === k).length])) as Record<ACodeAttribution, number>;
   const acodePresenceCounts = Object.fromEntries((['有', '無', '資料待確認'] as ACodePresence[]).map(k => [k, results.filter(r => r.acodePresence === k).length])) as Record<ACodePresence, number>;
+  const primaryCounts = Object.fromEntries((['當日有 A 碼', '當日未見 A 碼', '清冊／來源異常'] as const).map(k => [k, results.filter(r => primaryCategoryOf(r) === k).length])) as Record<Exclude<PrimaryCategory, '全部'>, number>;
   statusCounts['當日有 A 碼紀錄'] = acodePresenceCounts['有'];
   const uniqueA = new Set(acodes.map(x => x.recordId));
   const acodeQuantityTotal = [...uniqueA].map(id => acodes.find(x => x.recordId === id)?.rawQuantity ?? 0).reduce((sum, value) => sum + value, 0);
-  return { results, unmatchedAcode: unmatched, stats: { shiftCount: shifts.length, uniqueCaseDayCount: new Set(shifts.map(s => `${s.caseId}|${s.serviceDate}`)).size, supportQuantity: shifts.flatMap(s => s.items).reduce((n, i) => n + i.quantity, 0), classifiedShiftCount: acodePresenceCounts['有'], acodePresenceCounts, rosterRecordCount: roster.length, acodeRecordCount: acodes.length, acodeUniqueRecordCount: uniqueA.size, sharedAcodeReferenceCount: results.flatMap(r => r.acodes).length - uniqueA.size, statusCounts, attributionCounts, selfPayExcludedCount, unallocatedRosterCount: roster.filter(x => x.quantityStatus === 'unallocated').length, acodeQuantityTotal }, sources };
+  return { results, unmatchedAcode: unmatched, stats: { shiftCount: shifts.length, uniqueCaseDayCount: new Set(shifts.map(s => `${s.caseId}|${s.serviceDate}`)).size, supportQuantity: shifts.flatMap(s => s.items).reduce((n, i) => n + i.quantity, 0), classifiedShiftCount: acodePresenceCounts['有'], acodePresenceCounts, primaryCounts, rosterRecordCount: roster.length, acodeRecordCount: acodes.length, acodeUniqueRecordCount: uniqueA.size, sharedAcodeReferenceCount: results.flatMap(r => r.acodes).length - uniqueA.size, statusCounts, attributionCounts, selfPayExcludedCount, unallocatedRosterCount: roster.filter(x => x.quantityStatus === 'unallocated').length, acodeQuantityTotal }, sources };
 }
 
 export function runAudit(sources: ParsedSource[]) { return runAuditBundle(sources).results; }
 function excelSafe(value: unknown) { const text = String(value ?? ''); return /^[=+\-@]/.test(text) ? `'${text}` : text; }
 function uniqueAcodeRows(bundle: AuditBundle) { const grouped = new Map<string, ACodeEvidence[]>(); for (const result of bundle.results) for (const code of result.acodes) grouped.set(code.recordId, [...(grouped.get(code.recordId) ?? []), code]); return [...grouped.entries()].map(([recordId, entries]) => { const first = entries[0]; return [recordId, first.source.fileName, first.source.rowNumber, first.code, [...new Set(entries.map(x => x.date))].join('、'), first.rawQuantity, first.dateCount > 1 ? '日期核給數量待確認' : '可分配', first.recordedPeople.join('、'), entries.length > 1 ? '是' : '否']; }); }
-export function exportAuditBlob(bundle: AuditBundle) { const rows = bundle.results.map(r => [r.shift.caseId, r.shift.caseName, r.shift.serviceDate, r.shift.caregiver, r.shift.items.map(i => `${i.code}×${i.quantity}`).join('、'), r.roster.map(x => x.quantity === null ? '班次數量待確認' : String(x.quantity)).join('、'), r.acodes.map(x => x.code).join('、'), r.status, r.note, r.acodeAttribution, r.recordedPeople.join('、'), r.inferredPeople.join('、'), r.acodes.map(x => x.recordId).filter((id, i, a) => a.indexOf(id) === i).join('、'), r.dateAllocationStatus, r.attributionBasis].map(excelSafe)); const details = bundle.results.flatMap(r => r.shift.sourceRows.map(x => [excelSafe(r.shift.id), excelSafe(x.fileName), x.rowNumber])); const unmatched = bundle.unmatchedAcode.map(x => [excelSafe(x.source.fileName), x.source.rowNumber, excelSafe(x.date), excelSafe(x.code), excelSafe(x.reason)]); return new Blob([writeXlsx([{ name: '服務班次總表', rows: [['個案ID', '個案姓名', '服務日期', '居服員', '服務項目', '清冊數量', 'A碼', '查核結果', '備註', 'A碼人員歸屬', '政府記載人員', '推定對應人員', '原始A碼紀錄ID', '日期核給數量狀態', '判斷依據'], ...rows] }, { name: '支審原始明細', rows: [['班次ID', '來源檔案', '來源列'], ...details] }, { name: '當日A碼唯一紀錄', rows: [['原始紀錄ID', '來源檔案', '來源列', 'A碼', '涵蓋日期', '原始核給數量', '日期數量狀態', '原始記載人員', '共同參照'], ...uniqueAcodeRows(bundle).map(row => row.map(excelSafe))] }, { name: '未能對應A碼', rows: [['來源檔案', '來源列', '日期', 'A碼', '原因'], ...unmatched] }])], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }); }
+export function exportAuditBlob(bundle: AuditBundle) { const rows = bundle.results.map(r => [r.shift.caseId, r.shift.caseName, r.shift.serviceDate, r.shift.caregiver, r.shift.items.map(i => `${i.code}×${i.quantity}`).join('、'), r.roster.map(x => x.quantity === null ? '班次數量待確認' : String(x.quantity)).join('、'), r.acodes.map(x => x.code).join('、'), primaryCategoryOf(r), r.status, r.note, r.acodeAttribution, r.recordedPeople.join('、'), r.inferredPeople.join('、'), r.acodes.map(x => x.recordId).filter((id, i, a) => a.indexOf(id) === i).join('、'), r.dateAllocationStatus, r.attributionBasis].map(excelSafe)); const details = bundle.results.flatMap(r => r.shift.sourceRows.map(x => [excelSafe(r.shift.id), excelSafe(x.fileName), x.rowNumber])); const unmatched = bundle.unmatchedAcode.map(x => [excelSafe(x.source.fileName), x.source.rowNumber, excelSafe(x.date), excelSafe(x.code), excelSafe(x.reason)]); return new Blob([writeXlsx([{ name: '服務班次總表', rows: [['個案ID', '個案姓名', '服務日期', '居服員', '服務項目', '清冊數量', 'A碼', '主要分類', '查核結果', '備註', 'A碼人員歸屬', '政府記載人員', '推定對應人員', '原始A碼紀錄ID', '日期核給數量狀態', '判斷依據'], ...rows] }, { name: '支審原始明細', rows: [['班次ID', '來源檔案', '來源列'], ...details] }, { name: '當日A碼唯一紀錄', rows: [['原始紀錄ID', '來源檔案', '來源列', 'A碼', '涵蓋日期', '原始核給數量', '日期數量狀態', '原始記載人員', '共同參照'], ...uniqueAcodeRows(bundle).map(row => row.map(excelSafe))] }, { name: '未能對應A碼', rows: [['來源檔案', '來源列', '日期', 'A碼', '原因'], ...unmatched] }])], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }); }
 export function exportAudit(bundle: AuditBundle) { const blob=exportAuditBlob(bundle); const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='長照A碼疑似漏給班次查核結果.xlsx';a.click();URL.revokeObjectURL(url); }
