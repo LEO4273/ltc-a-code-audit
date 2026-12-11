@@ -83,20 +83,100 @@ export function validateMonthlySources(sources: ParsedSource[]): MonthlySourceVa
   return { ready: true, month: [...allMonths][0], sourceMonths };
 }
 
-type DayEvidence = { date: string; results: ShiftAuditResult[]; items: Set<string>; caregivers: Set<string>; starts: number[]; ends: number[]; actualCodes: Set<string> };
+type DayEvidence = { date: string; results: ShiftAuditResult[]; items: Set<string>; caregivers: Set<string>; starts: number[]; ends: number[]; actualCodes: Set<string>; acodeUnits: Map<string, Set<string>>; serviceUnits: Set<string>; eveningService: boolean; ageAtDate: number | null };
+
+const AA06_PRIMARY_SERVICE_CODES = new Set(['BA01', 'BA07', 'BA12']);
+const AA06_CHILD_SERVICE_CODE = 'BA02';
+const UNKNOWN_UNIT = '__UNKNOWN_UNIT__';
+
+function serviceUnitOf(values: Record<string, unknown>) {
+  for (const key of ['服務單位', '服務提供單位', '機構名稱', '單位名稱', '機構代碼']) {
+    const unit = normalized(values[key]);
+    if (unit) return unit;
+  }
+  return UNKNOWN_UNIT;
+}
+
+function ageOf(value: unknown) {
+  const number = Number(String(value ?? '').replace(/[^0-9.]/g, ''));
+  return Number.isFinite(number) && number >= 0 && number <= 120 ? number : null;
+}
+
+function ageAtDateOf(row: Record<string, unknown>, date: string) {
+  for (const key of ['年齡', '個案年齡', '服務對象年齡']) {
+    const age = ageOf(row[key]);
+    if (age !== null) return age;
+  }
+  for (const key of ['出生日期', '出生年月日', '出生年月日（民國）']) {
+    const raw = String(row[key] ?? '').trim();
+    const match = raw.match(/^(\d{2,4})[\-/年](\d{1,2})[\-/月](\d{1,2})/);
+    if (!match) continue;
+    const year = Number(match[1]) < 1911 ? Number(match[1]) + 1911 : Number(match[1]);
+    const birth = new Date(Date.UTC(year, Number(match[2]) - 1, Number(match[3])));
+    const target = new Date(`${date}T00:00:00Z`);
+    if (!Number.isNaN(birth.getTime()) && !Number.isNaN(target.getTime())) {
+      let age = target.getUTCFullYear() - birth.getUTCFullYear();
+      if (target.getUTCMonth() < birth.getUTCMonth() || (target.getUTCMonth() === birth.getUTCMonth() && target.getUTCDate() < birth.getUTCDate())) age -= 1;
+      return age >= 0 && age <= 120 ? age : null;
+    }
+  }
+  return null;
+}
+
+function eveningInterval(start: string, end: string) {
+  const startMinute = minutes(start);
+  const endMinute = minutes(end);
+  return startMinute !== null && endMinute !== null && endMinute > startMinute && startMinute >= 20 * 60 && endMinute <= 24 * 60;
+}
+
+function dayHasEveningService(results: ShiftAuditResult[]) {
+  return results.some(result => eveningInterval(result.shift.actualStart, result.shift.actualEnd) || eveningInterval(result.shift.scheduleStart, result.shift.scheduleEnd));
+}
+
+function aa06ServiceItems(day: DayEvidence) {
+  const items = [...day.items].filter(item => AA06_PRIMARY_SERVICE_CODES.has(item));
+  if (day.ageAtDate !== null && day.ageAtDate <= 12 && day.items.has(AA06_CHILD_SERVICE_CODE)) items.push(AA06_CHILD_SERVICE_CODE);
+  return new Set(items);
+}
+
+function isComparableServiceDay(day: DayEvidence, code: string) {
+  if (code === 'AA06') return aa06ServiceItems(day).size > 0;
+  if (code === 'AA08') return day.eveningService;
+  return true;
+}
+
+function hasSameUnitAcode(day: DayEvidence, code: string) {
+  const codeUnits = day.acodeUnits.get(code);
+  if (!codeUnits?.size) return false;
+  if (!day.serviceUnits.size) return codeUnits.has(UNKNOWN_UNIT);
+  if (codeUnits.has(UNKNOWN_UNIT)) return false;
+  return [...day.serviceUnits].some(unit => codeUnits.has(unit));
+}
 
 function buildDays(bundle: AuditBundle, month: string) {
   const days = new Map<string, DayEvidence>();
   for (const result of bundle.results) {
     if (!result.shift.caseId || monthOf(result.shift.serviceDate) !== month) continue;
     const key = dayKey(result.shift.caseId, result.shift.serviceDate);
-    const day = days.get(key) ?? { date: result.shift.serviceDate, results: [], items: new Set<string>(), caregivers: new Set<string>(), starts: [], ends: [], actualCodes: new Set<string>() };
+    const day = days.get(key) ?? { date: result.shift.serviceDate, results: [], items: new Set<string>(), caregivers: new Set<string>(), starts: [], ends: [], actualCodes: new Set<string>(), acodeUnits: new Map<string, Set<string>>(), serviceUnits: new Set<string>(), eveningService: false, ageAtDate: null };
     day.results.push(result);
     serviceCodes(result).forEach(code => day.items.add(code));
     if (result.shift.caregiver) day.caregivers.add(normalized(result.shift.caregiver));
     const start = minutes(result.shift.scheduleStart); const end = minutes(result.shift.scheduleEnd);
     if (start !== null && end !== null) { day.starts.push(start); day.ends.push(end); }
-    result.acodes.forEach(code => day.actualCodes.add(codeOf(code)));
+    result.shift.sourceRows.forEach(row => {
+      const unit = serviceUnitOf(row.values);
+      if (unit !== UNKNOWN_UNIT) day.serviceUnits.add(unit);
+    });
+    result.acodes.forEach(code => {
+      const normalizedCode = codeOf(code);
+      day.actualCodes.add(normalizedCode);
+      const units = day.acodeUnits.get(normalizedCode) ?? new Set<string>();
+      units.add(serviceUnitOf(code.source.values));
+      day.acodeUnits.set(normalizedCode, units);
+    });
+    day.eveningService ||= dayHasEveningService([result]);
+    if (day.ageAtDate === null) day.ageAtDate = result.shift.sourceRows.map(row => ageAtDateOf(row.values, day.date)).find(age => age !== null) ?? null;
     days.set(key, day);
   }
   return days;
@@ -105,6 +185,9 @@ function buildDays(bundle: AuditBundle, month: string) {
 function dateComparable(target: DayEvidence, candidate: DayEvidence, code: string, officialHolidayDates: Set<string>) {
   const rule = RULES[code] ?? { status: '碼別規則待確認' as MonthlyRuleStatus, mode: 'unknown' as const };
   if (rule.mode === 'monthly' || rule.mode === 'unknown') return false;
+  if (!isComparableServiceDay(target, code) || !isComparableServiceDay(candidate, code)) return false;
+  if (code === 'AA08' && (hasSameUnitAcode(target, 'AA09') || hasSameUnitAcode(candidate, 'AA09'))) return false;
+  if (code === 'AA09' && (hasSameUnitAcode(target, 'AA08') || hasSameUnitAcode(candidate, 'AA08'))) return false;
   if (rule.mode === 'sameCaregiver' && ![...target.caregivers].some(person => candidate.caregivers.has(person))) return false;
   if (rule.mode === 'weekend' && (!(dateIsWeekend(target.date) || officialHolidayDates.has(target.date)) || !(dateIsWeekend(candidate.date) || officialHolidayDates.has(candidate.date)))) return false;
   if (rule.mode === 'sameTime') {
@@ -145,6 +228,9 @@ export function runMonthlyAcodeGapAnalysis(bundle: AuditBundle, month: string, o
       const presentDates = sortedDays.filter(day => day.actualCodes.has(code)).map(day => day.date);
       if (!presentDates.length) continue;
       for (const target of sortedDays.filter(day => !day.actualCodes.has(code))) {
+        if (code === 'AA08' && hasSameUnitAcode(target, 'AA09')) continue;
+        if (code === 'AA09' && hasSameUnitAcode(target, 'AA08')) continue;
+        if (!isComparableServiceDay(target, code)) continue;
         const comparable = sortedDays.filter(day => day.date !== target.date && dateComparable(target, day, code, officialHolidayDates));
         const present = comparable.filter(day => day.actualCodes.has(code));
         if (!present.length) continue;
@@ -155,11 +241,17 @@ export function runMonthlyAcodeGapAnalysis(bundle: AuditBundle, month: string, o
         const shiftIds = targetResults.map(result => result.shift.id);
         const serviceItems = unique([...target.items]);
         const actualAcode = unique(targetResults.flatMap(result => result.acodes.map(codeOf)));
-        const reason = severity === '優先人工查核'
-          ? `同月相似服務日期前後均曾核給 ${code}，本日未見該碼，建議人工查核。`
-          : severity === '建議人工查核'
-            ? `同月相似服務日期曾核給 ${code}，本日未見該碼，列為差異觀察。`
-            : `目前只有少量可比較的 ${code} 核給紀錄，證據不足，無法判定中斷。`;
+        const reason = severity === '資料不足'
+          ? `目前只有少量可比較的 ${code} 核給紀錄，證據不足，無法判定中斷。`
+          : code === 'AA06'
+            ? '同月其他可比較服務日期曾核給 AA06，本日未見，建議人工查核。'
+            : code === 'AA08'
+              ? '本日未見 AA08，建議確認晚間服務核給情況。'
+              : code === 'AA09'
+                ? '同月其他可比較假日曾核給 AA09，本日未見，建議人工查核。'
+                : severity === '優先人工查核'
+                  ? `同月相似服務日期前後均曾核給 ${code}，本日未見該碼，建議人工查核。`
+                  : `同月相似服務日期曾核給 ${code}，本日未見該碼，列為差異觀察。`;
         const uncertainty = rule.status === '週末／公告日期規則需確認' ? '週末／公告日及正式適用資格仍需依當年度公告人工確認。' : '目前三類 Excel 未包含完整資格、照顧計畫或訓練資格資料。';
         findings.push({ id: `${caseId}|${target.date}|${code}`, caseId, caseName, serviceDate: target.date, caregivers: unique(targetResults.map(result => normalized(result.shift.caregiver)).filter(Boolean)), serviceItems, actualAcode, missingAcode: code, comparableDates: comparable.map(day => day.date), presentDates: present.map(day => day.date), priorDates: prior, nextDates: next, observedCount: present.length, comparableCount: comparable.length + 1, observedRate: present.length / (comparable.length + 1), severity, reason, ruleStatus: rule.status, uncertainty, shiftIds, sourceRefs: refsFor([...present.flatMap(day => day.results), ...targetResults], bundle.sources) });
       }
